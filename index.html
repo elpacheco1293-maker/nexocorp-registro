@@ -375,6 +375,10 @@
           <button onclick="cargarRevision()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold">Actualizar</button>
         </div>
       </div>
+      <div id="rev-aviso" class="hidden glow-card rounded-2xl px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ring-2 ring-violet-500/60">
+        <span id="rev-aviso-t" class="text-sm font-bold text-violet-400"></span>
+        <button onclick="revMarcarVistos()" class="px-4 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold">Marcar como vistos</button>
+      </div>
       <div id="rev-resumen" class="grid grid-cols-2 md:grid-cols-4 gap-4"></div>
       <div id="card-listos" class="glow-card rounded-2xl overflow-hidden">
         <div class="px-5 py-3 border-b border-slate-800"><h3 class="text-sm font-bold text-emerald-400 uppercase tracking-wider">Listos para revisar</h3></div>
@@ -1340,10 +1344,24 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       return String(it.d.tipo_diferencia || '').toLowerCase().includes('sobrante') ? -a : a;
     }
 
-    async function cargarRevision() {
-      if (!supabaseClient) return alert('Conecte Supabase primero.');
+    // Lo que ya viste se guarda en este navegador; lo que llega después se marca como NUEVO.
+    const REV_LS = 'eri_rev_vistos_lapaz_v1';
+    function revLeerVistos() { try { const v = localStorage.getItem(REV_LS); return v ? new Set(JSON.parse(v)) : null; } catch (e) { return null; } }
+    function revGuardarVistos(set) { try { localStorage.setItem(REV_LS, JSON.stringify([...set])); } catch (e) {} }
+    function revMarcarVistos() {
+      const set = new Set();
+      [...REV.listos, ...REV.incompletos, ...REV.rechazados].forEach(x => { x.nuevo = false; set.add(x.d.nro_dirca); });
+      revGuardarVistos(set); REV_FIRMA = ''; renderRevision();
+    }
+    let REV_OCUPADO = false, REV_FIRMA = '', REV_ULTIMA = 0;
+    async function cargarRevision(auto) {
+      if (!supabaseClient) { if (auto !== true) alert('Conecte Supabase primero.'); return; }
+      if (REV_OCUPADO) return;
+      REV_OCUPADO = true;
       const est = document.getElementById('rev-estado');
-      est.textContent = 'Revisando DIRCA pendientes...';
+      if (auto !== true) est.textContent = 'Revisando DIRCA pendientes...';
+      const previo = new Map();   // para no perder el SI/NO ni el picking que ya elegiste
+      [...REV.listos, ...REV.incompletos, ...REV.rechazados].forEach(x => previo.set(x.d.nro_dirca, x));
       try {
         const dircas = await _traerTodo((a, b, o) => { let q = supabaseClient.from('bd_dirca').select('*'); if (o) q = q.order('id'); return q.range(a, b); });
         const ids = dircas.map(d => d.nro_dirca).filter(Boolean);
@@ -1408,14 +1426,34 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
           const okC = c => c.fecha_picking && (!esFalt || env(c) >= dif);
           let sel = cands.findIndex(okC); if (sel < 0) sel = cands.findIndex(c => c.fecha_picking); if (sel < 0) sel = 0;
           const it = { d, cands, unit, desc: (cands[0] && cands[0].descripcion) || (costo && costo.descripcion) || '', sel, falta, err: '', esFalt, dif };
+          const pv = previo.get(d.nro_dirca);
+          if (pv) {
+            it.err = pv.err || '';
+            const pk = pv.cands[pv.sel] ? claveFilaPicking(pv.cands[pv.sel]) : null;
+            const j = pk ? cands.findIndex(c => claveFilaPicking(c) === pk) : -1;
+            if (j >= 0) it.sel = j;
+          }
           (falta.length ? inc : noCuadra ? rech : listos).push(it);
         });
+        // ----- nuevos: lo que no estaba en tu última revisión (la primera vez en este navegador todo cuenta como visto) -----
+        const todos = [...listos, ...inc, ...rech];
+        const idsAct = new Set(todos.map(x => x.d.nro_dirca));
+        let vistos = revLeerVistos();
+        vistos = vistos === null ? new Set(idsAct) : new Set([...vistos].filter(x => idsAct.has(x)));
+        revGuardarVistos(vistos);
+        todos.forEach(x => { x.nuevo = !vistos.has(x.d.nro_dirca); });
+        [listos, inc, rech].forEach(a => a.sort((x, y) => (y.nuevo ? 1 : 0) - (x.nuevo ? 1 : 0)));   // los nuevos arriba
+        const firma = [listos, inc, rech].map(a => a.map(x => x.d.nro_dirca + (x.nuevo ? '*' : '') + x.cands.length + x.falta.join(',')).join(';')).join('#') + '#' + desc.map(x => x.nro_dirca).join(';');
+        const cambio = firma !== REV_FIRMA; REV_FIRMA = firma;
+        REV_ULTIMA = Date.now();
+        est.textContent = 'Actualizado ' + new Date().toLocaleTimeString() + ' · se actualiza solo cada 10 min';
+        if (auto === true && !cambio) { REV_OCUPADO = false; return; }   // sin novedades: no se toca la pantalla
         REV = { listos, incompletos: inc, rechazados: rech, descartados: desc, vista: REV.vista || 'listos' };
-        est.textContent = 'Actualizado ' + new Date().toLocaleTimeString();
       } catch (e) {
         console.error(e);
-        est.textContent = 'Error: ' + (e.message || e);
+        est.textContent = 'Error: ' + (e.message || e) + (auto === true ? ' (se reintentará en 10 min)' : '');
       }
+      REV_OCUPADO = false;
       renderRevision();
     }
 
@@ -1425,11 +1463,26 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
 
     function renderRevision() {
       const L = REV.listos, I = REV.incompletos, R = REV.rechazados, D = REV.descartados, v = REV.vista || 'listos';
-      const tile = (k, t, n, c) => `<button onclick="revVista('${k}')" class="glow-card rounded-2xl px-4 py-3 text-left transition ${v === k ? 'ring-2 ring-violet-500' : 'opacity-75 hover:opacity-100'}"><div class="text-[11px] text-slate-400">${t}</div><div class="text-2xl font-black ${c}">${n}</div></button>`;
-      document.getElementById('rev-resumen').innerHTML = tile('listos', 'Listos para revisar', L.length, 'text-emerald-400') + tile('rechazados', 'Rechazados por cantidad', R.length, 'text-rose-400') + tile('incompletos', 'Incompletos', I.length, 'text-amber-400') + tile('descartados', 'Descartados', D.length, 'text-slate-400');
+      const cuenta = a => a.filter(x => x.nuevo).length;
+      const nL = cuenta(L), nR = cuenta(R), nI = cuenta(I), nTot = nL + nR + nI;
+      const tile = (k, t, n, c, nn) => `<button onclick="revVista('${k}')" class="glow-card rounded-2xl px-4 py-3 text-left transition ${v === k ? 'ring-2 ring-violet-500' : 'opacity-75 hover:opacity-100'}"><div class="text-[11px] text-slate-400">${t}</div><div class="text-2xl font-black ${c}">${n}${nn ? ` <span class="ml-1 align-middle text-[10px] font-extrabold px-1.5 py-0.5 rounded-md bg-violet-600 text-white">+${nn} nuevos</span>` : ''}</div></button>`;
+      const avisoEl = document.getElementById('rev-aviso');
+      avisoEl.classList.toggle('hidden', !nTot);
+      document.getElementById('rev-aviso-t').textContent = `🔔 ${nTot} nuevo${nTot === 1 ? '' : 's'} desde tu última revisión: ${nL} listos, ${nR} rechazados, ${nI} incompletos`;
+      document.title = (nTot ? '(' + nTot + ' nuevos) ' : '') + 'Nexocorp - Registro ERI La Paz';
+      const sepRev = (arr, i, cols) => {
+        const n = arr.filter(x => x.nuevo).length; if (!n) return '';
+        const fila = t => `<tr><td colspan="${cols}" class="px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-wider text-violet-400 bg-slate-900/60">${t}</td></tr>`;
+        if (i === 0) return fila('Nuevos (' + n + ')');
+        if (i === n && n < arr.length) return fila('Anteriores');
+        return '';
+      };
+      const rowCls = it => 'border-b border-slate-800 align-top' + (it.nuevo ? ' bg-violet-500/10' : '');
+      const pillNuevo = it => it.nuevo ? '<span class="ml-2 px-1.5 py-0.5 rounded-md text-[9px] font-extrabold bg-violet-600 text-white align-middle">NUEVO</span>' : '';
+      document.getElementById('rev-resumen').innerHTML = tile('listos', 'Listos para revisar', L.length, 'text-emerald-400', nL) + tile('rechazados', 'Rechazados por cantidad', R.length, 'text-rose-400', nR) + tile('incompletos', 'Incompletos', I.length, 'text-amber-400', nI) + tile('descartados', 'Descartados', D.length, 'text-slate-400');
       ['listos', 'rechazados', 'incompletos', 'descartados'].forEach(k => document.getElementById('card-' + k).classList.toggle('hidden', k !== v));
       const bd = document.getElementById('rev-badge');
-      bd.textContent = L.length; bd.classList.toggle('hidden', !L.length);
+      bd.textContent = L.length + (nTot ? ' +' + nTot : ''); bd.classList.toggle('hidden', !L.length && !nTot);
       const head = c => `<thead class="bg-slate-900/90 text-slate-400 uppercase font-bold text-[10px] tracking-wider border-b border-slate-800"><tr>${c.map(x => `<th class="p-2">${x}</th>`).join('')}</tr></thead>`;
       const sel = 'bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-100 max-w-[190px]';
       const btnDesc = (lista, i) => `<button onclick="revDescartar('${lista}', ${i})" class="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-rose-400 hover:border-rose-400 text-[11px] font-bold">Descartar</button>`;
@@ -1437,8 +1490,8 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       const tablaRev = (arr, lista) => !arr.length ? `<p class="p-6 text-xs text-slate-500 italic text-center">${lista === 'listos' ? 'No hay DIRCA completos esperando revisión.' : 'Ningún DIRCA rechazado por cantidad.'}</p>` :
         `<table class="w-full text-left text-xs">${head(['DIRCA', 'Producto', 'Carga', 'Picking', 'Diferencia', 'Días', 'Error picking', 'Acción'])}<tbody>` + arr.map((it, i) => {
           const p = it.cands[it.sel] || {}, dias = revDias(it), rech = dias > 45, cant = revCant(it), env = revEnv(it);
-          return `<tr class="border-b border-slate-800 align-top">
-            <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}</td>
+          return sepRev(arr, i, 8) + `<tr class="${rowCls(it)}">
+            <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}${pillNuevo(it)}</td>
             <td class="p-2"><div class="font-mono font-bold text-slate-100">${escH(it.d.codigo)}</div><div class="text-[11px] text-slate-400">${escH(it.desc)}</div></td>
             <td class="p-2 font-mono text-slate-300">${escH(it.d.nro_carga)}</td>
             <td class="p-2 text-[11px] text-slate-300 space-y-1">
@@ -1454,8 +1507,8 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       document.getElementById('rev-rechazados').innerHTML = tablaRev(R, 'rechazados');
 
       document.getElementById('rev-incompletos').innerHTML = !I.length ? '<p class="p-6 text-xs text-slate-500 italic text-center">Nada pendiente por completar.</p>' :
-        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Código', 'Carga', 'Qué falta', 'Acción'])}<tbody>` + I.map((it, i) => `<tr class="border-b border-slate-800 align-top">
-          <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}</td>
+        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Código', 'Carga', 'Qué falta', 'Acción'])}<tbody>` + I.map((it, i) => `${sepRev(I, i, 5)}<tr class="${rowCls(it)}">
+          <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}${pillNuevo(it)}</td>
           <td class="p-2 font-mono text-slate-300">${escH(it.d.codigo)}</td>
           <td class="p-2 font-mono text-slate-300">${escH(it.d.nro_carga)}</td>
           <td class="p-2 space-x-1 space-y-1">${it.falta.map(f => `<span class="inline-block px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">${escH(f)}</span>`).join('')}</td>
@@ -2127,6 +2180,18 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
         }
       });
     }
+
+    // ---------- "En revisión" se actualiza sola cada 10 minutos ----------
+    const REV_CADA_MS = 10 * 60 * 1000;
+    async function revAuto() {
+      if (!supabaseClient) return;
+      const a = document.activeElement;
+      if (a && a.tagName === 'SELECT' && a.closest('#section-revision')) { setTimeout(revAuto, 30000); return; }   // no molestar mientras eliges
+      await cargarRevision(true);
+    }
+    setTimeout(revAuto, 4000);
+    setInterval(revAuto, REV_CADA_MS);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - REV_ULTIMA > REV_CADA_MS) revAuto(); });
 
     function downloadTemplate(tipo) {
       let headers = [];
