@@ -178,7 +178,7 @@
               </h3>
               <span id="count-costos" class="text-[10px] bg-violet-500/10 text-violet-300 px-2.5 py-1 rounded-full border border-violet-500/20 font-mono">Consultando...</span>
             </div>
-            <p class="text-[11px] text-slate-400 mb-4">Columnas: <span class="text-slate-300 font-mono">codigo, descripcion, unidad_medida, costo_unitario</span></p>
+            <p class="text-[11px] text-slate-400 mb-4">Columnas: <span class="text-slate-300 font-mono">codigo, descripcion, unidad_medida, costo_unitario</span><br><span class="text-cyan-300">También acepta directo el reporte de costos (ITEM_NUMBER, ITEM_DESCRIPTION, PRIMARY_UOM, UNIT_COST). Al subirlo, los códigos que ya existen se actualizan con el costo nuevo y los códigos nuevos se agregan; los que no estén en el archivo no se tocan.</span></p>
 
             <label class="block border-2 border-dashed border-violet-500/30 hover:border-violet-400 rounded-xl p-4 text-center cursor-pointer transition bg-violet-950/20 group">
               <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleFileUpload(event, 'bd_costos')">
@@ -869,10 +869,10 @@
 
         if (tabla === 'bd_costos') {
           return {
-            codigo: String(findVal('codigo', 'cod', 'item') || '').trim(),
-            descripcion: String(findVal('descripcion', 'desc', 'nombre') || '').trim(),
-            unidad_medida: String(findVal('unidadmedida', 'um', 'unidad') || 'UND').trim(),
-            costo_unitario: parseNumber(findVal('costounitario', 'costo', 'unitario', 'precio'))
+            codigo: limpiarCelda(findVal('codigo', 'cod', 'item', 'itemnumber')),
+            descripcion: String(findVal('descripcion', 'desc', 'nombre', 'itemdescription') || '').trim(),
+            unidad_medida: String(findVal('unidadmedida', 'um', 'unidad', 'primaryuom', 'uom') || 'UND').trim(),
+            costo_unitario: parseNumber(findVal('costounitario', 'costo', 'unitario', 'precio', 'unitcost'))
           };
         } else if (tabla === 'bd_carga_picking') {
           return {
@@ -934,6 +934,37 @@
       return { nuevas, omitidas };
     }
 
+    // Costos: los códigos que ya existen se reemplazan por el costo nuevo y los nuevos se agregan (en Supabase, función reemplazar_costos)
+    async function reemplazarCostos(filas, ui) {
+      const validas = filas.filter(r => r.codigo && r.costo_unitario > 0);
+      const sinCosto = filas.length - validas.length;
+      if (!validas.length) { ui.pContainer.classList.add('hidden'); alert('El archivo no tiene filas con código y costo mayor a 0.'); return; }
+      if (!confirm('Se actualizarán ' + validas.length + ' costos.\n\nLos códigos que ya existen se reemplazan por el costo del archivo y los códigos nuevos se agregan. Los códigos que no estén en el archivo no se tocan.' + (sinCosto ? '\n\n' + sinCosto + ' filas sin costo (0 o vacío) se omitirán.' : '') + '\n\n¿Continuar?')) { ui.pContainer.classList.add('hidden'); return; }
+      const LOTE = 1000, total = validas.length, lotes = Math.ceil(total / LOTE);
+      let hechos = 0, actualizados = 0, nuevos = 0;
+      for (let i = 0; i < lotes; i++) {
+        const batch = validas.slice(i * LOTE, (i + 1) * LOTE);
+        const { data, error } = await supabaseClient.rpc('reemplazar_costos', { p_rows: batch });
+        if (error) {
+          console.error('reemplazar_costos:', error);
+          const falta = /Could not find the function|does not exist/i.test(error.message || '');
+          alert((falta ? 'Falta ejecutar el SQL de costos en Supabase (supabase_paso6_costos_bodega.sql).' : 'Error en el lote ' + (i + 1) + ': ' + error.message) + (hechos ? '\n\nYa se habían actualizado ' + hechos + ' costos antes del error.' : ''));
+          ui.pContainer.classList.add('hidden');
+          return;
+        }
+        hechos += batch.length; actualizados += (data && data.actualizados) || 0; nuevos += (data && data.nuevos) || 0;
+        const pct = Math.round(hechos / total * 100);
+        ui.pBar.style.width = pct + '%'; ui.pPercent.textContent = pct + '%';
+        ui.pCounter.textContent = 'Procesados: ' + hechos + ' de ' + total + ' costos';
+        ui.pBatch.textContent = 'Lote ' + (i + 1) + ' / ' + lotes;
+      }
+      await actualizarContadoresCloud();
+      setTimeout(() => {
+        alert('¡Costos actualizados!\n' + actualizados + ' códigos ya existían y se actualizaron.\n' + nuevos + ' códigos nuevos se agregaron.' + (sinCosto ? '\n' + sinCosto + ' filas sin costo se omitieron.' : ''));
+        ui.pContainer.classList.add('hidden');
+      }, 200);
+    }
+
     async function enviarLotesASupabaseCloud(tabla, filas) {
       const pContainer = document.getElementById('progressContainer');
       const pBar = document.getElementById('progressBar');
@@ -944,6 +975,8 @@
       pContainer.classList.remove('hidden');
       pBar.style.width = '0%';
       pPercent.textContent = '0%';
+
+      if (tabla === 'bd_costos') { await reemplazarCostos(filas, { pContainer, pBar, pPercent, pCounter, pBatch }); return; }
 
       let omitidas = 0;
       if (tabla === 'bd_carga_picking') {
@@ -1507,16 +1540,20 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       document.getElementById('rev-rechazados').innerHTML = tablaRev(R, 'rechazados');
 
       document.getElementById('rev-incompletos').innerHTML = !I.length ? '<p class="p-6 text-xs text-slate-500 italic text-center">Nada pendiente por completar.</p>' :
-        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Código', 'Carga', 'Qué falta', 'Acción'])}<tbody>` + I.map((it, i) => `${sepRev(I, i, 5)}<tr class="${rowCls(it)}">
+        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Código', 'Carga', 'Bodega', 'Qué falta', 'Acción'])}<tbody>` + I.map((it, i) => `${sepRev(I, i, 6)}<tr class="${rowCls(it)}">
           <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}${pillNuevo(it)}</td>
           <td class="p-2 font-mono text-slate-300">${escH(it.d.codigo)}</td>
           <td class="p-2 font-mono text-slate-300">${escH(it.d.nro_carga)}</td>
+          <td class="p-2 font-mono font-bold text-slate-200 whitespace-nowrap">${escH(revBodega(it))}</td>
           <td class="p-2 space-x-1 space-y-1">${it.falta.map(f => `<span class="inline-block px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">${escH(f)}</span>`).join('')}</td>
           <td class="p-2"><div class="flex flex-col gap-1.5 w-32"><button onclick="revAPlanilla(${i})" class="px-3 py-1.5 rounded-lg border border-violet-500/50 text-violet-400 hover:bg-violet-500/10 text-[11px] font-bold">Llenar en Planilla</button>${btnDesc('incompletos', i)}</div></td></tr>`).join('') + '</tbody></table>';
 
       document.getElementById('rev-descartados').innerHTML = !D.length ? '<p class="text-xs text-slate-500 italic">Ninguno.</p>' :
         D.map((x, i) => `<div class="flex justify-between items-center py-1.5 border-b border-slate-800 text-xs"><span class="font-mono text-slate-300">${escH(x.nro_dirca)}</span><button onclick="revRestaurar(${i})" class="text-violet-400 hover:underline text-[11px] font-bold">Restaurar</button></div>`).join('');
     }
+
+    // Bodega de destino del DIRCA (viene del ticket); si el ticket no la trae, se usa la del picking
+    function revBodega(it) { return (it.d && it.d.bodega) || (it.cands && it.cands[0] && it.cands[0].bodega) || '—'; }
 
     function exportarRevisionExcel() {
       if (!REV.listos.length && !REV.rechazados.length && !REV.incompletos.length) return alert('No hay DIRCA en revisión para exportar.');
@@ -1541,8 +1578,8 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
         XLSX.utils.book_append_sheet(wb, ws, nombre);
       });
       if (REV.incompletos.length) {
-        const ws2 = XLSX.utils.json_to_sheet(REV.incompletos.map(it => ({ 'DIRCA': it.d.nro_dirca, 'Código': it.d.codigo, 'Carga': it.d.nro_carga, 'Qué falta': it.falta.join('; ') })));
-        ws2['!cols'] = [14, 16, 18, 70].map(w => ({ wch: w }));
+        const ws2 = XLSX.utils.json_to_sheet(REV.incompletos.map(it => ({ 'DIRCA': it.d.nro_dirca, 'Código': it.d.codigo, 'Carga': it.d.nro_carga, 'Bodega': revBodega(it), 'Qué falta': it.falta.join('; ') })));
+        ws2['!cols'] = [14, 16, 18, 10, 70].map(w => ({ wch: w }));
         XLSX.utils.book_append_sheet(wb, ws2, 'Incompletos');
       }
       XLSX.writeFile(wb, `Revision_ERI_LaPaz_${_hoyLocal()}.xlsx`);
