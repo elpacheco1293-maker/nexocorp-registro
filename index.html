@@ -241,6 +241,38 @@
         </div>
 
       </div>
+    
+      <!-- CONTROL DE CARGA DE PICKING -->
+      <div id="control-picking" class="glow-card p-6 rounded-2xl space-y-5">
+        <div class="flex flex-wrap justify-between items-center gap-3">
+          <div>
+            <h3 class="font-bold text-sm text-white">Control de carga de picking</h3>
+            <p class="text-[11px] text-slate-400">Qué fechas de picking tienes cargadas, para saber si falta algún día antes de revisar DIRCA.</p>
+          </div>
+          <button type="button" onclick="cargarControlPicking(); cargarLogCargas();" class="px-4 py-1.5 rounded-xl border border-slate-700 hover:border-violet-500 text-slate-200 text-xs font-bold transition">Actualizar</button>
+        </div>
+        <div id="cp-resumen" class="grid grid-cols-2 md:grid-cols-4 gap-3"></div>
+        <div class="grid md:grid-cols-5 gap-5">
+          <div class="md:col-span-3">
+            <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">Últimos 45 días</div>
+            <div id="cp-dias" class="rounded-xl border border-slate-800 overflow-y-auto custom-scrollbar" style="max-height:380px"></div>
+          </div>
+          <div class="md:col-span-2 space-y-4">
+            <div>
+              <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">¿Está esta carga o LPN en picking?</div>
+              <div class="flex gap-2">
+                <input id="cp-q" type="text" autocomplete="off" placeholder="Ej: OSB30000114942" onkeydown="if(event.key==='Enter'){buscarCargaControl()}" class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-violet-500">
+                <button type="button" onclick="buscarCargaControl()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold transition">Buscar</button>
+              </div>
+              <div id="cp-res" class="mt-2 space-y-2"></div>
+            </div>
+            <div>
+              <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">Últimas cargas de archivos</div>
+              <div id="cp-log" class="space-y-1.5"></div>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- PESTAÑA 2: PLANILLA DE REGISTRO -->
@@ -691,7 +723,7 @@
       if (tabId === 'historial') renderTablaHistorial();
       if (tabId === 'revision') cargarRevision();
       if (tabId === 'dashboard') renderDashboardCharts();
-      if (tabId === 'carga') actualizarContadoresCloud();
+      if (tabId === 'carga') { actualizarContadoresCloud(); cargarControlPicking(); cargarLogCargas(); }
     }
 
     function initSupabase() {
@@ -752,6 +784,7 @@
 
       const file = event.target.files[0];
       if (!file) return;
+      ARCHIVO_ACTUAL = file.name;
 
       const reader = new FileReader();
       reader.onload = async function(e) {
@@ -934,6 +967,103 @@
       return { nuevas, omitidas };
     }
 
+    // ================= CONTROL DE CARGA DE PICKING =================
+    let ARCHIVO_ACTUAL = '';
+    const DIAS_SEM = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+    const fmtF = iso => { const p = String(iso || '').substring(0, 10).split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : '—'; };
+    const isoLocal = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const sqlFalta = e => /Could not find the function|does not exist|schema cache/i.test((e && e.message) || '');
+
+    async function cargarControlPicking() {
+      const res = document.getElementById('cp-resumen');
+      if (!res || !supabaseClient) return;
+      const cont = document.getElementById('cp-dias');
+      try {
+        const { data, error } = await supabaseClient.rpc('control_picking', { p_dias: 45 });
+        if (error) throw error;
+        const porFecha = {};
+        (data.dias || []).forEach(d => { porFecha[String(d.fecha).substring(0, 10)] = d; });
+        const hoy = new Date(), lista = [];
+        for (let i = 0; i < 45; i++) {
+          const d = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() - i);
+          lista.push({ d, iso: isoLocal(d), dato: porFecha[isoLocal(d)] });
+        }
+        const sinDatos = lista.filter(x => !x.dato && x.d.getDay() !== 0).length;   // los domingos no se cuentan como faltantes
+        let hace = null;
+        if (data.fecha_max) { const f = String(data.fecha_max).substring(0, 10).split('-'); hace = Math.round((new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate()) - new Date(+f[0], +f[1] - 1, +f[2])) / 86400000); }
+        const tile = (t, v, sub, cls) => `<div class="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2.5"><div class="text-[11px] text-slate-400">${t}</div><div class="text-lg font-black font-mono ${cls || 'text-white'}">${v}</div>${sub ? `<div class="text-[10px] text-slate-500">${sub}</div>` : ''}</div>`;
+        res.innerHTML =
+          tile('Última fecha cargada', fmtF(data.fecha_max), hace === null ? '' : (hace <= 0 ? 'hoy' : 'hace ' + hace + (hace === 1 ? ' día' : ' días')), hace !== null && hace > 1 ? 'text-rose-400' : 'text-emerald-400') +
+          tile('Primera fecha', fmtF(data.fecha_min), '') +
+          tile('Total de filas', Number(data.total || 0).toLocaleString('es-BO'), '') +
+          tile('Días sin datos', sinDatos, 'de los últimos 45 (sin domingos)', sinDatos ? 'text-rose-400' : 'text-emerald-400');
+        cont.innerHTML = '<table class="w-full text-xs"><thead class="sticky top-0 bg-slate-900"><tr class="text-left text-[10px] uppercase tracking-wider text-slate-400"><th class="p-2">Fecha</th><th class="p-2 text-right">Filas</th><th class="p-2 text-right">Cargas</th><th class="p-2">Estado</th></tr></thead><tbody>' +
+          lista.map(x => {
+            const dom = x.d.getDay() === 0;
+            const est = x.dato ? '<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-bold">Cargado</span>'
+              : dom ? '<span class="text-slate-500">domingo</span>'
+              : '<span class="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-400 border border-rose-500/30 font-bold">Sin datos</span>';
+            return `<tr class="border-t border-slate-800 ${!x.dato && !dom ? 'bg-rose-500/5' : ''}"><td class="p-2 font-mono text-slate-200 whitespace-nowrap">${fmtF(x.iso).substring(0, 5)} <span class="text-slate-500">${DIAS_SEM[x.d.getDay()]}</span></td><td class="p-2 text-right font-mono text-slate-200">${x.dato ? Number(x.dato.filas).toLocaleString('es-BO') : '—'}</td><td class="p-2 text-right font-mono text-slate-200">${x.dato ? x.dato.cargas : '—'}</td><td class="p-2">${est}</td></tr>`;
+          }).join('') + '</tbody></table>';
+      } catch (e) {
+        console.warn('control_picking:', e);
+        res.innerHTML = '';
+        cont.innerHTML = `<p class="p-4 text-xs text-slate-400">${sqlFalta(e) ? 'Falta ejecutar el SQL del control en Supabase (supabase_paso7_control_picking.sql).' : 'No se pudo consultar: ' + escH((e && e.message) || e)}</p>`;
+      }
+    }
+
+    async function buscarCargaControl() {
+      const out = document.getElementById('cp-res');
+      const q = document.getElementById('cp-q').value.trim();
+      if (q.length < 4) { out.innerHTML = '<p class="text-xs text-slate-500">Escribe al menos 4 caracteres.</p>'; return; }
+      if (!supabaseClient) return;
+      out.innerHTML = '<p class="text-xs text-slate-500">Buscando...</p>';
+      const { data, error } = await supabaseClient.rpc('estado_carga_picking', { p_texto: q });
+      if (error) { out.innerHTML = `<p class="text-xs text-rose-400">${sqlFalta(error) ? 'Falta ejecutar el SQL del control en Supabase (supabase_paso7_control_picking.sql).' : escH(error.message)}</p>`; return; }
+      if (!data || !data.length) {
+        out.innerHTML = '<div class="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400 font-semibold">No existe en carga picking, ni como carga ni como LPN. Revisa el número o sube el archivo del WMS de esa fecha.</div>';
+        return;
+      }
+      out.innerHTML = data.map(r => `<div class="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs"><div class="font-mono font-bold text-white">${escH(r.nro_carga)}</div><div class="text-slate-300">${r.filas} filas · ${r.lpns} LPN · ${r.productos} productos</div><div class="text-slate-400">Picking del ${fmtF(r.fecha_min)}${r.fecha_min !== r.fecha_max ? ' al ' + fmtF(r.fecha_max) : ''}</div></div>`).join('');
+    }
+
+    async function cargarLogCargas() {
+      const box = document.getElementById('cp-log');
+      if (!box || !supabaseClient) return;
+      const { data, error } = await supabaseClient.from('cargas_log').select('*').order('fecha', { ascending: false }).limit(8);
+      if (error) { box.innerHTML = `<p class="text-xs text-slate-500">${sqlFalta(error) ? 'Falta ejecutar el SQL del control (paso 7).' : 'Sin datos.'}</p>`; return; }
+      if (!data.length) { box.innerHTML = '<p class="text-xs text-slate-500">Aún no hay cargas registradas. Se anotarán desde la próxima que hagas.</p>'; return; }
+      const nom = { bd_carga_picking: 'Picking', bd_costos: 'Costos', bd_dirca: 'DIRCA' };
+      box.innerHTML = data.map(r => {
+        const f = new Date(r.fecha);
+        const cuando = String(f.getDate()).padStart(2, '0') + '/' + String(f.getMonth() + 1).padStart(2, '0') + ' ' + String(f.getHours()).padStart(2, '0') + ':' + String(f.getMinutes()).padStart(2, '0');
+        const rango = r.fecha_min ? ` · picking ${fmtF(r.fecha_min).substring(0, 5)}${r.fecha_min !== r.fecha_max ? '–' + fmtF(r.fecha_max).substring(0, 5) : ''}` : '';
+        const cant = r.detalle ? escH(r.detalle) : `${r.filas_nuevas} nuevas${r.filas_omitidas ? ', ' + r.filas_omitidas + ' ya existían' : ''}`;
+        return `<div class="rounded-lg bg-slate-900 border border-slate-800 px-3 py-1.5 text-[11px]"><div class="flex justify-between"><b class="text-slate-200">${escH(nom[r.tabla] || r.tabla)}</b><span class="font-mono text-slate-500">${cuando}</span></div><div class="text-slate-400 truncate" title="${escH(r.archivo || '')}">${escH(r.archivo || '—')}</div><div class="text-slate-400">${cant}${rango}</div></div>`;
+      }).join('');
+    }
+
+    async function registrarCargaLog(o) {
+      try {
+        if (!supabaseClient) return;
+        const { error } = await supabaseClient.from('cargas_log').insert([Object.assign({ archivo: ARCHIVO_ACTUAL }, o)]);
+        if (error) console.warn('cargas_log:', error.message);
+        cargarLogCargas();
+      } catch (e) { console.warn('cargas_log:', e); }
+    }
+    function infoFechasPicking(filas) {
+      const f = filas.map(r => r.fecha_picking).filter(Boolean).sort();
+      return { total: filas.length, fmin: f[0] || null, fmax: f[f.length - 1] || null };
+    }
+    // Desde un DIRCA incompleto: abre el control y busca su carga
+    function revVerControl(i) {
+      const it = REV.incompletos[i]; if (!it) return;
+      tabSwitch('carga');
+      document.getElementById('cp-q').value = it.d.nro_carga || '';
+      buscarCargaControl();
+      document.getElementById('control-picking').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
     // Costos: los códigos que ya existen se reemplazan por el costo nuevo y los nuevos se agregan (en Supabase, función reemplazar_costos)
     async function reemplazarCostos(filas, ui) {
       const validas = filas.filter(r => r.codigo && r.costo_unitario > 0);
@@ -959,6 +1089,7 @@
         ui.pBatch.textContent = 'Lote ' + (i + 1) + ' / ' + lotes;
       }
       await actualizarContadoresCloud();
+      await registrarCargaLog({ tabla: 'bd_costos', filas_archivo: filas.length, filas_nuevas: nuevos, filas_omitidas: sinCosto, detalle: actualizados + ' actualizados, ' + nuevos + ' nuevos' + (sinCosto ? ', ' + sinCosto + ' sin costo' : '') });
       setTimeout(() => {
         alert('¡Costos actualizados!\n' + actualizados + ' códigos ya existían y se actualizaron.\n' + nuevos + ' códigos nuevos se agregaron.' + (sinCosto ? '\n' + sinCosto + ' filas sin costo se omitieron.' : ''));
         ui.pContainer.classList.add('hidden');
@@ -977,6 +1108,7 @@
       pPercent.textContent = '0%';
 
       if (tabla === 'bd_costos') { await reemplazarCostos(filas, { pContainer, pBar, pPercent, pCounter, pBatch }); return; }
+      const infoPick = tabla === 'bd_carga_picking' ? infoFechasPicking(filas) : null;
 
       let omitidas = 0;
       if (tabla === 'bd_carga_picking') {
@@ -994,6 +1126,7 @@
         if (filas.length === 0) {
           pContainer.classList.add('hidden');
           alert('No hay filas nuevas: las ' + omitidas + ' filas del archivo ya estaban cargadas. No se duplicó nada.');
+          registrarCargaLog({ tabla, filas_archivo: infoPick.total, filas_nuevas: 0, filas_omitidas: omitidas, fecha_min: infoPick.fmin, fecha_max: infoPick.fmax, detalle: 'Sin filas nuevas (ya estaba cargado)' });
           return;
         }
       }
@@ -1026,6 +1159,8 @@
       }
 
       await actualizarContadoresCloud();
+      await registrarCargaLog({ tabla, filas_archivo: infoPick ? infoPick.total : totalFilas, filas_nuevas: totalFilas, filas_omitidas: omitidas, fecha_min: infoPick ? infoPick.fmin : null, fecha_max: infoPick ? infoPick.fmax : null });
+      if (tabla === 'bd_carga_picking') cargarControlPicking();
 
       setTimeout(() => {
         alert(`¡Carga de documentos exitosa en Supabase Cloud!
@@ -1546,7 +1681,7 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
           <td class="p-2 font-mono text-slate-300">${escH(it.d.nro_carga)}</td>
           <td class="p-2 font-mono font-bold text-slate-200 whitespace-nowrap">${escH(revBodega(it))}</td>
           <td class="p-2 space-x-1 space-y-1">${it.falta.map(f => `<span class="inline-block px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30">${escH(f)}</span>`).join('')}</td>
-          <td class="p-2"><div class="flex flex-col gap-1.5 w-32"><button onclick="revAPlanilla(${i})" class="px-3 py-1.5 rounded-lg border border-violet-500/50 text-violet-400 hover:bg-violet-500/10 text-[11px] font-bold">Llenar en Planilla</button>${btnDesc('incompletos', i)}</div></td></tr>`).join('') + '</tbody></table>';
+          <td class="p-2"><div class="flex flex-col gap-1.5 w-32"><button onclick="revAPlanilla(${i})" class="px-3 py-1.5 rounded-lg border border-violet-500/50 text-violet-400 hover:bg-violet-500/10 text-[11px] font-bold">Llenar en Planilla</button><button onclick="revVerControl(${i})" class="px-3 py-1.5 rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-500/10 text-[11px] font-bold">Ver en control</button>${btnDesc('incompletos', i)}</div></td></tr>`).join('') + '</tbody></table>';
 
       document.getElementById('rev-descartados').innerHTML = !D.length ? '<p class="text-xs text-slate-500 italic">Ninguno.</p>' :
         D.map((x, i) => `<div class="flex justify-between items-center py-1.5 border-b border-slate-800 text-xs"><span class="font-mono text-slate-300">${escH(x.nro_dirca)}</span><button onclick="revRestaurar(${i})" class="text-violet-400 hover:underline text-[11px] font-bold">Restaurar</button></div>`).join('');
